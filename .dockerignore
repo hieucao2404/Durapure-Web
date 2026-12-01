@@ -1,6 +1,9 @@
 .git
 .gitignore
 .env
+garden/.env
+private/
+recordings/
 **/node_modules
 **/bin
 **/obj

@@ -24,8 +24,13 @@ services:
       PORT: 5000
       DATABASE_URL: postgresql://durapure:${POSTGRES_PASSWORD:-durapure_local_only}@database:5432/durapure
       DATABASE_SSL: "false"
-      SMTP_USER: ${SMTP_USER:-}
-      SMTP_PASS: ${SMTP_PASS:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_REFRESH_TOKEN: ${GOOGLE_REFRESH_TOKEN:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_SESSION_SECRET: ${ADMIN_SESSION_SECRET:-}
+      JWT_SECRET: ${JWT_SECRET:-}
     ports:
       - "5000:5000"
     volumes:

@@ -5,7 +5,7 @@ WORKDIR /app
 COPY BanCafe/backend/package.json BanCafe/backend/package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY BanCafe/backend/server.js BanCafe/backend/setup_db.js BanCafe/backend/init_supabase.sql ./
+COPY BanCafe/backend/server.js BanCafe/backend/admin_auth.js BanCafe/backend/jwt_auth.js BanCafe/backend/customers.js BanCafe/backend/gmail_mailer.js BanCafe/backend/setup_db.js BanCafe/backend/init_supabase.sql ./
 COPY BanCafe/wwwroot ./public
 
 RUN mkdir -p uploads && chown -R node:node /app

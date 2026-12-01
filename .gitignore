@@ -3,6 +3,9 @@ node_modules/
 backend/node_modules/
 backend/.env
 .env
+garden/.env
+private/
+recordings/
 
 # .NET / C#
 bin/

@@ -12,7 +12,7 @@ const API_BASE_URL = window.location.hostname === 'durapure.local'
     ? 'http://localhost:5000/api'
     : '/api';
 
-// Change this URL to swap the demo footage. Keep DEMO for prerecorded videos.
+// Prerecorded orchard footage for the public demo. Change this URL to swap videos.
 const GARDEN_CAMERA_CONFIG = {
     videoUrl: 'https://www.youtube.com/watch?v=mg2AFVIfEgM',
     cameraId: 'CAM-01',
@@ -95,8 +95,13 @@ const langMap = {
 
 // Initialize Page
 document.addEventListener('DOMContentLoaded', () => {
+    // Remove credentials left by the former browser-only account demo.
+    localStorage.removeItem('durapure_users');
+    const savedUser = JSON.parse(localStorage.getItem('durapure_current_user') || 'null');
+    if (savedUser && 'password' in savedUser) localStorage.removeItem('durapure_current_user');
     loadCartFromStorage();
     initCommonUI();
+    restoreCustomerSession();
     registerWebViewListeners();
     injectAnimationCSS();
     applyTranslation();
@@ -119,6 +124,31 @@ document.addEventListener('DOMContentLoaded', () => {
     // Initial scroll reveal setup
     setTimeout(initScrollReveal, 100);
 });
+
+async function restoreCustomerSession() {
+    const saved = JSON.parse(localStorage.getItem('durapure_current_user') || 'null');
+    if (saved?.isAdmin) return;
+    try {
+        const response = await fetch(`${API_BASE_URL}/auth/me`, { cache: 'no-store' });
+        if (response.ok) {
+            const data = await response.json();
+            localStorage.setItem('durapure_current_user', JSON.stringify(data.user));
+            prefillCheckoutFromAccount(data.user);
+        } else if (response.status === 401) {
+            localStorage.removeItem('durapure_current_user');
+        }
+        updateHeaderUserUI();
+    } catch (error) {
+        console.error('Could not restore customer session:', error);
+    }
+}
+
+function prefillCheckoutFromAccount(user) {
+    const name = document.getElementById('cust-name');
+    const email = document.getElementById('cust-email');
+    if (name && !name.value) name.value = user.name;
+    if (email && !email.value) email.value = user.email;
+}
 
 // Common UI Elements (Navbar, Cart Drawer, Login Modal)
 function initCommonUI() {
@@ -432,6 +462,12 @@ async function handleBrowserFetch(msg) {
             }
             case 'getAdminData': {
                 const res = await fetch(`${API_BASE_URL}/admin/data`);
+                if (res.status === 401) {
+                    localStorage.removeItem('durapure_current_user');
+                    window.location.href = 'index.html?openAuth=login';
+                    break;
+                }
+                if (!res.ok) throw new Error('Could not load admin data');
                 const data = await res.json();
                 products = data.products;
                 blogs = data.blogs;
@@ -742,19 +778,7 @@ function handleHostMessage(msg) {
                 updateHeaderUserUI();
                 window.location.href = 'admin.html';
             } else {
-                // Try local user login fallback
-                const email = document.getElementById('auth-email')?.value;
-                const password = document.getElementById('auth-password')?.value;
-                let users = JSON.parse(localStorage.getItem('durapure_users') || '[]');
-                const user = users.find(u => u.email === email && u.password === password);
-                if (user) {
-                    localStorage.setItem('durapure_current_user', JSON.stringify(user));
-                    showToast(currentLang === 'EN' ? ("Login successful! Welcome " + user.name + ".") : ("Đăng nhập thành công! Chào mừng " + user.name + "."), "success");
-                    closeAuthModal();
-                    updateHeaderUserUI();
-                } else {
-                    showToast(currentLang === 'EN' ? "Incorrect email or password!" : "Email hoặc Mật khẩu không chính xác!", "error");
-                }
+                showToast(currentLang === 'EN' ? "Incorrect email or password!" : "Email hoặc Mật khẩu không chính xác!", "error");
             }
             break;
         case 'crudResponse':
@@ -2277,6 +2301,12 @@ function renderBlogDetailPage() {
     setTimeout(initScrollReveal, 100);
 }
 
+function escapeCustomerText(value) {
+    return String(value ?? '').replace(/[&<>"']/g, character => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[character]);
+}
+
 // ==========================================
 // CLIENT / USER AUTHENTICATION CONTROLLER
 // ==========================================
@@ -2330,6 +2360,20 @@ function renderAuthModal(mode) {
                 </p>
             </div>
         `;
+    } else if (mode === 'verify') {
+        container.innerHTML = `
+            <div class="relative bg-[#294C2F] border border-[#547044] rounded-xl max-w-sm w-full p-8 text-center space-y-5 shadow-2xl" onclick="event.stopPropagation()">
+                <button onclick="closeAuthModal()" aria-label="Close" class="absolute top-4 right-4 text-durian-accent/60 hover:text-white">✕</button>
+                <h2 class="font-serif text-2xl font-bold text-durian-gold text-left">${currentLang === 'EN' ? 'Verify your email' : 'Xác minh email'}</h2>
+                <p class="text-sm text-durian-accent text-left">${currentLang === 'EN' ? 'Enter the six-digit code sent to your email. It expires in 10 minutes.' : 'Nhập mã 6 số đã gửi đến email. Mã hết hạn sau 10 phút.'}</p>
+                <form class="space-y-4" onsubmit="handleEmailVerification(event)">
+                    <input id="verification-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required placeholder="000000" aria-label="Verification code" class="w-full bg-[#463325] border border-[#547044]/50 text-white rounded px-4 py-3 text-center tracking-widest focus:outline-none focus:border-durian-gold">
+                    <button type="submit" class="w-full bg-forest hover:bg-forest-hover text-white text-xs font-bold py-3.5 rounded uppercase">${currentLang === 'EN' ? 'VERIFY EMAIL' : 'XÁC MINH EMAIL'}</button>
+                </form>
+                <button type="button" onclick="resendVerificationCode()" class="text-sm text-durian-gold hover:underline">${currentLang === 'EN' ? 'Send a new code' : 'Gửi mã mới'}</button>
+                <p class="text-xs text-durian-accent/70"><a href="#" onclick="event.preventDefault(); renderAuthModal('register')" class="hover:underline">${currentLang === 'EN' ? 'Change email or password' : 'Đổi email hoặc mật khẩu'}</a></p>
+            </div>
+        `;
     } else {
         container.innerHTML = `
             <div class="relative bg-[#294C2F] border border-[#547044] rounded-xl max-w-sm w-full p-8 text-center space-y-6 shadow-2xl transition-all duration-300 transform scale-100" onclick="event.stopPropagation()">
@@ -2365,6 +2409,7 @@ function renderAuthModal(mode) {
                         ? `Already have an account? <a href="#" onclick="event.preventDefault(); renderAuthModal('login')" class="text-durian-gold hover:underline font-semibold">Sign In</a>`
                         : `Đã có tài khoản? <a href="#" onclick="event.preventDefault(); renderAuthModal('login')" class="text-durian-gold hover:underline font-semibold">Đăng nhập</a>`}
                 </p>
+                ${pendingVerificationEmail ? `<p class="text-xs text-durian-accent/70"><a href="#" onclick="event.preventDefault(); renderAuthModal('verify')" class="text-durian-gold hover:underline">${currentLang === 'EN' ? 'I already have a code' : 'Tôi đã có mã xác minh'}</a></p>` : ''}
             </div>
         `;
     }
@@ -2385,45 +2430,105 @@ function closeAuthModal() {
     document.body.classList.remove('overflow-hidden');
 }
 
-function handleUserRegister(event) {
+async function handleUserRegister(event) {
     event.preventDefault();
-    const name = document.getElementById('reg-name').value;
-    const email = document.getElementById('reg-email').value;
+    const name = document.getElementById('reg-name').value.trim();
+    const email = document.getElementById('reg-email').value.trim();
     const password = document.getElementById('reg-password').value;
-
-    let users = JSON.parse(localStorage.getItem('durapure_users') || '[]');
-    if (users.some(u => u.email === email)) {
-        showToast(currentLang === 'EN' ? "This email is already registered!" : "Email này đã được đăng ký!", "warning");
+    if (password.length < 10) {
+        showToast(currentLang === 'EN' ? 'Use at least 10 characters for your password.' : 'Mật khẩu cần ít nhất 10 ký tự.', 'warning');
         return;
     }
-
-    users.push({ name, email, password });
-    localStorage.setItem('durapure_users', JSON.stringify(users));
-
-    showToast(currentLang === 'EN' ? "Account registered successfully!" : "Đăng ký tài khoản thành công!", "success");
-    renderAuthModal('login');
+    try {
+        const response = await fetch(`${API_BASE_URL}/auth/register`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name, email, password })
+        });
+        const data = await response.json();
+        if (!response.ok) return showToast(data.message || 'Could not create account.', 'error');
+        pendingVerificationEmail = email.trim().toLowerCase();
+        sessionStorage.setItem('durapure_pending_email', pendingVerificationEmail);
+        renderAuthModal('verify');
+        showToast(currentLang === 'EN' ? 'Check your email for the six-digit code.' : 'Kiểm tra email để lấy mã 6 số.', 'success');
+    } catch {
+        showToast(currentLang === 'EN' ? 'Could not connect to the server.' : 'Không thể kết nối đến máy chủ.', 'error');
+    }
 }
 
-function handleUserLogin(event) {
-    event.preventDefault();
-    const email = document.getElementById('auth-email').value;
-    const password = document.getElementById('auth-password').value;
+let pendingVerificationEmail = sessionStorage.getItem('durapure_pending_email') || '';
 
-    if (window.chrome && window.chrome.webview) {
-        sendHostMessage({
-            action: 'loginAdmin',
-            username: email,
-            password: password
+async function handleEmailVerification(event) {
+    event.preventDefault();
+    const code = document.getElementById('verification-code').value.trim();
+    if (!pendingVerificationEmail) return renderAuthModal('register');
+    try {
+        const response = await fetch(`${API_BASE_URL}/auth/verify-email`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: pendingVerificationEmail, code })
         });
-    } else {
-        // Fallback for simulation outside WebView2 environment
-        setTimeout(() => {
-            const isMockAdmin = (email === 'admin@durapure.vn' && password === 'admin') || (email === 'admin@durapure.vn' && password === 'Admin@123');
-            handleHostMessage({
-                action: 'adminLoginResponse',
-                success: isMockAdmin
-            });
-        }, 100);
+        const data = await response.json();
+        if (!response.ok) return showToast(data.message || 'Could not verify email.', 'error');
+        pendingVerificationEmail = '';
+        sessionStorage.removeItem('durapure_pending_email');
+        localStorage.setItem('durapure_current_user', JSON.stringify(data.user));
+        closeAuthModal();
+        updateHeaderUserUI();
+        prefillCheckoutFromAccount(data.user);
+        showToast(currentLang === 'EN' ? 'Email verified. You are signed in.' : 'Đã xác minh email và đăng nhập.', 'success');
+    } catch {
+        showToast(currentLang === 'EN' ? 'Could not connect to the server.' : 'Không thể kết nối đến máy chủ.', 'error');
+    }
+}
+
+async function resendVerificationCode() {
+    if (!pendingVerificationEmail) return renderAuthModal('register');
+    try {
+        const response = await fetch(`${API_BASE_URL}/auth/resend-code`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: pendingVerificationEmail })
+        });
+        const data = await response.json();
+        showToast(response.ok
+            ? (currentLang === 'EN' ? 'A new code was sent.' : 'Đã gửi mã mới.')
+            : (data.message || 'Could not send a new code.'), response.ok ? 'success' : 'error');
+    } catch {
+        showToast(currentLang === 'EN' ? 'Could not connect to the server.' : 'Không thể kết nối đến máy chủ.', 'error');
+    }
+}
+
+async function handleUserLogin(event) {
+    event.preventDefault();
+    const email = document.getElementById('auth-email').value.trim();
+    const password = document.getElementById('auth-password').value;
+    const isAdminEmail = email.toLowerCase() === 'admin@durapure.vn';
+    try {
+        const response = await fetch(`${API_BASE_URL}/${isAdminEmail ? 'admin/login' : 'auth/login'}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            const message = response.status === 401
+                ? (currentLang === 'EN' ? 'Incorrect email or password.' : 'Email hoặc mật khẩu không chính xác.')
+                : (data.message || (currentLang === 'EN' ? 'Could not sign in.' : 'Không thể đăng nhập.'));
+            return showToast(message, 'error');
+        }
+        if (isAdminEmail) {
+            localStorage.setItem('durapure_current_user', JSON.stringify({ name: 'Administrator', email, isAdmin: true }));
+            window.location.href = 'admin.html';
+            return;
+        }
+        localStorage.setItem('durapure_current_user', JSON.stringify(data.user));
+        closeAuthModal();
+        updateHeaderUserUI();
+        prefillCheckoutFromAccount(data.user);
+        showToast(currentLang === 'EN' ? 'Signed in successfully.' : 'Đăng nhập thành công.', 'success');
+    } catch {
+        showToast(currentLang === 'EN' ? 'Could not connect to the server.' : 'Không thể kết nối đến máy chủ.', 'error');
     }
 }
 
@@ -2436,6 +2541,10 @@ function handleUserIconClick(event) {
 }
 
 function handleUserLogout() {
+    if (!(window.chrome && window.chrome.webview)) {
+        fetch(`${API_BASE_URL}/admin/logout`, { method: 'POST' }).catch(() => {});
+        fetch(`${API_BASE_URL}/auth/logout`, { method: 'POST' }).catch(() => {});
+    }
     localStorage.removeItem('durapure_current_user');
     showToast(currentLang === 'EN' ? "Logged out successfully." : "Đã đăng xuất tài khoản.", "info");
     const dropdown = document.getElementById('user-dropdown-menu');
@@ -2456,7 +2565,7 @@ function updateHeaderUserUI() {
     if (currentUser) {
         dropdownMenu.innerHTML = `
             <div class="py-1 text-sm font-sans" role="none">
-                <div class="px-4 py-2 text-xs text-durian-gold border-b border-durian-lighter/40 font-semibold" id="dropdown-username">${currentLang === 'EN' ? 'Hello, ' : 'Xin chào, '}${currentUser.name}!</div>
+                <div class="px-4 py-2 text-xs text-durian-gold border-b border-durian-lighter/40 font-semibold" id="dropdown-username">${currentLang === 'EN' ? 'Hello, ' : 'Xin chào, '}${escapeCustomerText(currentUser.name)}!</div>
                 <a href="admin.html" id="dropdown-admin-link" class="${currentUser.isAdmin ? '' : 'hidden'} block px-4 py-2.5 text-durian-accent hover:bg-durian hover:text-white transition-colors" role="menuitem">${t.adminPanel}</a>
                 <button onclick="handleUserLogout()" class="w-full text-left block px-4 py-2.5 text-durian-accent hover:bg-durian hover:text-white transition-colors focus:outline-none" role="menuitem">${t.logout}</button>
             </div>

@@ -1,18 +1,16 @@
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
+require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
-const nodemailer = require('nodemailer');
-require('dotenv').config();
-
-const transporter = nodemailer.createTransport({
-  service: 'gmail',
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS
-  }
-});
+const crypto = require('crypto');
+const { promisify } = require('util');
+const { createSessionCookie, requireAdmin, passwordsMatch } = require('./admin_auth');
+const { signToken, verifyToken, readCookie, sessionCookie } = require('./jwt_auth');
+const { ensureCustomersSchema } = require('./customers');
+const { createGmailMailer } = require('./gmail_mailer');
+const gmailMailer = createGmailMailer();
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -42,6 +40,67 @@ const pool = new Pool({
     rejectUnauthorized: false // Required for Supabase / cloud DB connections
   } : false
 });
+const scrypt = promisify(crypto.scrypt);
+const authAttempts = new Map();
+const CODE_LIFETIME_MS = 10 * 60 * 1000;
+const CODE_RESEND_MS = 60 * 1000;
+const CODE_MAX_ATTEMPTS = 5;
+
+function verificationHash(email, code) {
+  const key = process.env.JWT_SECRET || process.env.ADMIN_SESSION_SECRET;
+  if (!key || Buffer.byteLength(key) < 32) throw new Error('JWT signing secret is required for email verification');
+  return crypto.createHmac('sha256', key).update(`${email}:${code}`).digest('hex');
+}
+
+function emailSenderConfigured() {
+  return gmailMailer.configured();
+}
+
+async function sendVerificationCode(email, code) {
+  const message = `Your Durapure verification code is ${code}. It expires in 10 minutes. If you did not sign up, ignore this email.`;
+  await gmailMailer.send({ to: email, subject: 'Your Durapure verification code', text: message });
+}
+
+function tooManyLoginAttempts(key) {
+  const now = Date.now();
+  if (authAttempts.size > 1000) {
+    for (const [storedKey, value] of authAttempts) {
+      if (value.until < now) authAttempts.delete(storedKey);
+    }
+  }
+  const attempt = authAttempts.get(key);
+  if (!attempt || attempt.until < now) {
+    authAttempts.set(key, { count: 1, until: now + 15 * 60 * 1000 });
+    return false;
+  }
+  attempt.count += 1;
+  return attempt.count > 10;
+}
+
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = await scrypt(password, salt, 64);
+  return `scrypt:${salt}:${hash.toString('hex')}`;
+}
+
+async function verifyPassword(password, stored) {
+  if (typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt' || !/^[a-f0-9]{32}$/.test(parts[1]) || !/^[a-f0-9]{128}$/.test(parts[2])) return false;
+  const actual = await scrypt(password, parts[1], 64);
+  return crypto.timingSafeEqual(actual, Buffer.from(parts[2], 'hex'));
+}
+
+function customerCookie(accountId) {
+  return sessionCookie('durapure_customer', signToken(accountId, 'customer'), '/api');
+}
+
+async function currentCustomer(req) {
+  const claims = verifyToken(readCookie(req, 'durapure_customer'), 'customer');
+  if (!claims || !/^\d+$/.test(claims.sub)) return null;
+  const result = await pool.query('SELECT id, fullname, email FROM customer_accounts WHERE id = $1', [claims.sub]);
+  return result.rows[0] || null;
+}
 
 // Helper: Save Base64 Uploads to local disk
 function saveBase64File(fileName, base64Data, req) {
@@ -74,7 +133,7 @@ app.get('/api/health', async (req, res) => {
 // 1. GET Settings
 app.get('/api/settings', async (req, res) => {
   try {
-    const result = await pool.query('SELECT settingkey, settingvalue, description FROM settings');
+    const result = await pool.query("SELECT settingkey, settingvalue, description FROM settings WHERE settingkey NOT IN ('AdminUsername', 'AdminPassword')");
     // Map column names to PascalCase for frontend compatibility
     const settings = result.rows.map(row => ({
       SettingKey: row.settingkey,
@@ -173,17 +232,202 @@ app.post('/api/visit', async (req, res) => {
   }
 });
 
-// 4. Admin Authentication
+app.post('/api/auth/register', async (req, res) => {
+  const body = req.body || {};
+  const name = typeof body.name === 'string' ? body.name.trim() : '';
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = body.password;
+  res.set('Cache-Control', 'no-store');
+  if (!name || name.length > 150 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 ||
+      typeof password !== 'string' || password.length < 10 || password.length > 128) {
+    return res.status(400).json({ success: false, message: 'Use a name, valid email, and password of 10 to 128 characters.' });
+  }
+  if (!emailSenderConfigured()) return res.status(503).json({ success: false, message: 'Email verification is not configured yet.' });
+  if (tooManyLoginAttempts(`${req.ip}:register:${email}`)) {
+    return res.status(429).json({ success: false, message: 'Too many requests. Try again later.' });
+  }
+  const client = await pool.connect().catch(err => {
+    console.error(err);
+    return null;
+  });
+  if (!client) return res.status(503).json({ success: false, message: 'Database unavailable.' });
+  try {
+    await client.query('BEGIN');
+    const existing = await client.query('SELECT 1 FROM customer_accounts WHERE email = $1', [email]);
+    if (existing.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(409).json({ success: false, message: 'Email already registered.' });
+    }
+    const pending = await client.query('SELECT sentat FROM pending_customer_signups WHERE email = $1 FOR UPDATE', [email]);
+    if (pending.rowCount && Date.now() - new Date(pending.rows[0].sentat).getTime() < CODE_RESEND_MS) {
+      await client.query('ROLLBACK');
+      return res.status(429).json({ success: false, message: 'Wait one minute before requesting another code.' });
+    }
+    const passwordHash = await hashPassword(password);
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const codeHash = verificationHash(email, code);
+    await client.query(`INSERT INTO pending_customer_signups (email, fullname, passwordhash, codehash, expiresat, sentat, attempts)
+      VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP, 0)
+      ON CONFLICT (email) DO UPDATE SET fullname = EXCLUDED.fullname, passwordhash = EXCLUDED.passwordhash,
+        codehash = EXCLUDED.codehash, expiresat = EXCLUDED.expiresat, sentat = CURRENT_TIMESTAMP, attempts = 0`,
+    [email, name, passwordHash, codeHash, new Date(Date.now() + CODE_LIFETIME_MS)]);
+    await sendVerificationCode(email, code);
+    await client.query('COMMIT');
+    res.status(202).json({ success: true, verificationRequired: true, message: 'Verification code sent.' });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error(err);
+    res.status(503).json({ success: false, message: 'Could not send verification code. Try again later.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.post('/api/auth/resend-code', async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  res.set('Cache-Control', 'no-store');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+    return res.status(400).json({ success: false, message: 'Enter a valid email.' });
+  }
+  if (!emailSenderConfigured()) return res.status(503).json({ success: false, message: 'Email verification is not configured yet.' });
+  if (tooManyLoginAttempts(`${req.ip}:resend:${email}`)) {
+    return res.status(429).json({ success: false, message: 'Too many requests. Try again later.' });
+  }
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const result = await client.query('SELECT sentat FROM pending_customer_signups WHERE email = $1 FOR UPDATE', [email]);
+    if (!result.rowCount) {
+      await client.query('ROLLBACK');
+      return res.status(404).json({ success: false, message: 'No pending sign-up for this email. Please sign up again.' });
+    }
+    if (Date.now() - new Date(result.rows[0].sentat).getTime() < CODE_RESEND_MS) {
+      await client.query('ROLLBACK');
+      return res.status(429).json({ success: false, message: 'Wait one minute before requesting another code.' });
+    }
+    const code = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    await client.query('UPDATE pending_customer_signups SET codehash = $2, expiresat = $3, sentat = CURRENT_TIMESTAMP, attempts = 0 WHERE email = $1',
+      [email, verificationHash(email, code), new Date(Date.now() + CODE_LIFETIME_MS)]);
+    await sendVerificationCode(email, code);
+    await client.query('COMMIT');
+    res.json({ success: true, message: 'New verification code sent.' });
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error(err);
+    res.status(503).json({ success: false, message: 'Could not send verification code. Try again later.' });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+app.post('/api/auth/verify-email', async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const code = req.body?.code;
+  res.set('Cache-Control', 'no-store');
+  if (!email || email.length > 254 || typeof code !== 'string' || !/^\d{6}$/.test(code)) {
+    return res.status(400).json({ success: false, message: 'Enter the six-digit code.' });
+  }
+  if (tooManyLoginAttempts(`${req.ip}:verify:${email}`)) {
+    return res.status(429).json({ success: false, message: 'Too many attempts. Try again later.' });
+  }
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query('BEGIN');
+    const result = await client.query('SELECT * FROM pending_customer_signups WHERE email = $1 FOR UPDATE', [email]);
+    const pending = result.rows[0];
+    if (!pending || new Date(pending.expiresat).getTime() <= Date.now() || pending.attempts >= CODE_MAX_ATTEMPTS) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ success: false, message: 'Code expired or unavailable. Request a new code.' });
+    }
+    const expected = Buffer.from(pending.codehash, 'hex');
+    const actual = Buffer.from(verificationHash(email, code), 'hex');
+    if (!crypto.timingSafeEqual(expected, actual)) {
+      await client.query('UPDATE pending_customer_signups SET attempts = attempts + 1 WHERE email = $1', [email]);
+      await client.query('COMMIT');
+      return res.status(400).json({ success: false, message: 'Incorrect code. Please try again.' });
+    }
+    const created = await client.query(
+      'INSERT INTO customer_accounts (fullname, email, passwordhash) VALUES ($1, $2, $3) RETURNING id, fullname, email',
+      [pending.fullname, email, pending.passwordhash]
+    );
+    await client.query('DELETE FROM pending_customer_signups WHERE email = $1', [email]);
+    await client.query('COMMIT');
+    const account = created.rows[0];
+    authAttempts.delete(`${req.ip}:verify:${email}`);
+    res.set('Set-Cookie', customerCookie(account.id));
+    res.status(201).json({ success: true, user: { name: account.fullname, email: account.email, isAdmin: false } });
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    if (err.code === '23505') return res.status(409).json({ success: false, message: 'Email already registered.' });
+    console.error(err);
+    res.status(500).json({ success: false, message: 'Could not verify email.' });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const body = req.body || {};
+  const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+  const password = body.password;
+  res.set('Cache-Control', 'no-store');
+  if (!email || email.length > 254 || typeof password !== 'string' || password.length > 128) {
+    return res.status(401).json({ success: false, message: 'Invalid email or password.' });
+  }
+  const attemptKey = `${req.ip}:${email}`;
+  if (tooManyLoginAttempts(attemptKey)) {
+    return res.status(429).json({ success: false, message: 'Too many attempts. Try again later.' });
+  }
+  try {
+    const result = await pool.query('SELECT id, fullname, email, passwordhash FROM customer_accounts WHERE email = $1', [email]);
+    const account = result.rows[0];
+    if (!account || !(await verifyPassword(password, account.passwordhash))) {
+      return res.status(401).json({ success: false, message: 'Invalid email or password.' });
+    }
+    authAttempts.delete(attemptKey);
+    res.set('Set-Cookie', customerCookie(account.id));
+    res.json({ success: true, user: { name: account.fullname, email: account.email, isAdmin: false } });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ success: false, message: 'Could not sign in.' });
+  }
+});
+
+app.get('/api/auth/me', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const account = await currentCustomer(req);
+    if (!account) return res.status(401).json({ authenticated: false });
+    res.json({ authenticated: true, user: { name: account.fullname, email: account.email, isAdmin: false } });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not load account.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  res.set('Set-Cookie', sessionCookie('durapure_customer', '', '/api'));
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true });
+});
+
 app.post('/api/admin/login', async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password } = req.body || {};
+  const attemptKey = `${req.ip}:admin:${email}`;
+  if (tooManyLoginAttempts(attemptKey)) {
+    return res.status(429).json({ success: false, message: 'Too many attempts. Try again later.' });
+  }
   try {
     const userRes = await pool.query('SELECT settingvalue FROM settings WHERE settingkey = \'AdminUsername\'');
-    const passRes = await pool.query('SELECT settingvalue FROM settings WHERE settingkey = \'AdminPassword\'');
-    
     const dbEmail = userRes.rows[0]?.settingvalue;
-    const dbPass = passRes.rows[0]?.settingvalue;
-    
-    if (email === dbEmail && password === dbPass) {
+    const expectedPassword = process.env.ADMIN_PASSWORD;
+
+    res.set('Cache-Control', 'no-store');
+    if (email === dbEmail && passwordsMatch(password, expectedPassword)) {
+      authAttempts.delete(attemptKey);
+      res.set('Set-Cookie', createSessionCookie());
       res.json({ success: true });
     } else {
       res.status(401).json({ success: false, message: 'Invalid credentials' });
@@ -193,6 +437,14 @@ app.post('/api/admin/login', async (req, res) => {
     res.status(500).json({ success: false, message: err.message });
   }
 });
+
+app.post('/api/admin/logout', (req, res) => {
+  res.set('Set-Cookie', sessionCookie('durapure_admin', '', '/api/admin'));
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true });
+});
+
+app.use('/api/admin', requireAdmin);
 
 // 5. GET All Admin Data (Orders, Designs, Products, Blogs)
 app.get('/api/admin/data', async (req, res) => {
@@ -333,9 +585,8 @@ app.post('/api/checkout', async (req, res) => {
     await client.query('COMMIT');
 
     // Send Confirmation Email
-    if (customerEmail && process.env.SMTP_USER && process.env.SMTP_PASS) {
+    if (customerEmail && emailSenderConfigured()) {
       const mailOptions = {
-        from: process.env.SMTP_USER,
         to: customerEmail,
         subject: `Xác nhận đơn hàng ${orderCode} từ Durapure`,
         html: `
@@ -362,13 +613,7 @@ app.post('/api/checkout', async (req, res) => {
         `
       };
       
-      transporter.sendMail(mailOptions, (error, info) => {
-        if (error) {
-          console.error("Error sending email: ", error);
-        } else {
-          console.log('Email sent: ' + info.response);
-        }
-      });
+      gmailMailer.send(mailOptions).catch(error => console.error('Order email failed:', error.message));
     }
 
     res.json({ success: true, orderId: orderCode });
@@ -645,6 +890,8 @@ async function startServer() {
     const { initializeDatabase } = require('./setup_db');
     await initializeDatabase();
   }
+
+  await ensureCustomersSchema(pool);
 
   app.listen(PORT, () => {
     console.log(`Durapure API server running on port ${PORT}`);

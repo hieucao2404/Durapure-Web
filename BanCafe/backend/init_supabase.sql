@@ -92,7 +92,6 @@ CREATE TABLE farm_videos (
 -- Chèn Cấu hình
 INSERT INTO settings (settingkey, settingvalue, description) VALUES
 ('AdminUsername', 'admin@durapure.vn', 'Tài khoản đăng nhập trang quản trị'),
-('AdminPassword', 'Admin@123', 'Mật khẩu đăng nhập trang quản trị (Plaintext cho demo)'),
 ('SeoTitle', 'Durapure - Sầu riêng miền Tây tuyển chọn', 'Tiêu đề SEO mặc định của trang web'),
 ('SeoDescription', 'Durapure tuyển chọn sầu riêng Ri6, Monthong và Musang King từ các nhà vườn miền Tây, chín tự nhiên và truy xuất rõ ràng.', 'Mô tả SEO mặc định'),
 ('ContactPhone', '0901 234 567', 'Số điện thoại liên hệ hotline'),

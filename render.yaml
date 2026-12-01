@@ -19,6 +19,20 @@ services:
         value: "true"
       - key: STATIC_ROOT
         value: /app/public
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_SESSION_SECRET
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REFRESH_TOKEN
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
 
 databases:
   - name: durapure-db
